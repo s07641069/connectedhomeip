@@ -18,6 +18,7 @@
 
 #include "AppTask.h"
 #include "LEDManager.h"
+#include "PWMManager.h"
 
 LOG_MODULE_DECLARE(app, CONFIG_CHIP_APP_LOG_LEVEL);
 
@@ -39,4 +40,14 @@ void AppTask::LinkLeds(LedManager & ledManager)
 #if !CONFIG_PWM
     ledManager.linkLed(LedManager::EAppLed_App0, 1);
 #endif /* !CONFIG_PWM */
+}
+
+void AppTask::LinkPwms(PwmManager & pwmManager)
+{
+    // TLSR9118BDK40D (not V1): three entries in pwm_pool/out.
+    // The GPIO status LED remains under LinkLeds(). These are logical roles,
+    // not claims about the physical LED colors.
+    pwmManager.linkPwm(PwmManager::EAppPwm_Red, 0);
+    pwmManager.linkPwm(PwmManager::EAppPwm_Green, 1);
+    pwmManager.linkPwm(PwmManager::EAppPwm_Blue, 2);
 }

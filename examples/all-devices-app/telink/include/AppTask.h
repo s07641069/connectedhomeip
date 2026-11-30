@@ -28,6 +28,7 @@ private:
 
     CHIP_ERROR Init(void);
     void LinkLeds(LedManager & ledManager);
+    void LinkPwms(PwmManager & pwmManager) override;
 
     static AppTask sAppTask;
 };

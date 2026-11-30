@@ -19,12 +19,13 @@
 #include "AllDevicesServer.h"
 #include "AppTaskCommon.h"
 #include "FabricTableDelegate.h"
-
+#include "GatesBench.h"
 #include <app/DefaultSafeAttributePersistenceProvider.h>
 #include <app/EventManagement.h>
 #include <app/InteractionModelEngine.h>
 #include <app/TestEventTriggerDelegate.h>
 #include <app/persistence/DefaultAttributePersistenceProvider.h>
+#include <array>
 #include <binding-handler/BindingHandler.h>
 #include <credentials/DeviceAttestationCredsProvider.h>
 #include <credentials/GroupDataProviderImpl.h>
@@ -34,6 +35,7 @@
 #include <device/api/allocator/ConsecutiveEndpointIdAllocator.h>
 #include <device/api/allocator/EndpointIdAllocator.h>
 #include <device/capabilities/identify/LoggingIdentifyDelegate.h>
+#include <device/types/on-off-plug-in-unit/impl/LoggingOnOffPlugInUnit.h>
 #include <device/types/root-node/RootNode.h>
 #include <platform/DeviceControlServer.h>
 #include <platform/DeviceInfoProvider.h>
@@ -60,15 +62,13 @@ namespace app {
 namespace all_devices {
 namespace {
 
-constexpr const char * kDeviceTypeStorageKey = "all-devices/dev-type";
-constexpr size_t kMaxDeviceTypeLength        = 64;
+constexpr size_t kGateDeviceCount = 4;
 
 constexpr EndpointId kRootEndpointId   = 0;
 constexpr EndpointId kDeviceEndpointId = 1;
 
 CommonCaseDeviceServerInitParams * gInitParams = nullptr;
 
-std::string gDeviceType;
 bool gServerStarted = false;
 
 DefaultAttributePersistenceProvider gAttributePersistenceProvider;
@@ -78,9 +78,9 @@ LoggingIdentifyDelegate gIdentifyDelegate;
 DefaultTimerDelegate gTimerDelegate;
 BindingHandler gBindingHandler;
 
-std::unique_ptr<CodeDrivenDataModelProvider> gDataModelProvider;
+std::unique_ptr<GatesBenchProvider> gDataModelProvider;
 std::unique_ptr<RootNode> gRootNodeDevice;
-std::unique_ptr<DeviceInterface> gConstructedDevice;
+std::array<std::unique_ptr<LoggingOnOffPlugInUnit>, kGateDeviceCount> gConstructedDevices;
 
 #if CHIP_ENABLE_OPENTHREAD
 DeviceLayer::NetworkCommissioning::GenericThreadDriver gThreadDriver;
@@ -154,8 +154,8 @@ CHIP_ERROR PopulateAllDevicesDataModelProvider(CommonCaseDeviceServerInitParams 
     ReturnErrorOnFailure(gGroupDataProvider.Init());
     Credentials::SetGroupDataProvider(&gGroupDataProvider);
 
-    gDataModelProvider =
-        std::make_unique<CodeDrivenDataModelProvider>(*initParams.persistentStorageDelegate, gAttributePersistenceProvider);
+    gDataModelProvider = std::make_unique<GatesBenchProvider>(*initParams.persistentStorageDelegate, gAttributePersistenceProvider);
+
     VerifyOrReturnError(gDataModelProvider != nullptr, CHIP_ERROR_NO_MEMORY);
 
     static SimpleTestEventTriggerDelegate testEventTriggerDelegate;
@@ -163,68 +163,41 @@ CHIP_ERROR PopulateAllDevicesDataModelProvider(CommonCaseDeviceServerInitParams 
 
     ReturnErrorOnFailure(CreateAndRegisterRootNode(initParams));
 
-    NoHooksDeviceFactory::GetInstance().Init(NoHooksDeviceFactory::Context{
-        .groupDataProvider        = gGroupDataProvider,
-        .fabricTable              = Server::GetInstance().GetFabricTable(),
-        .timerDelegate            = gTimerDelegate,
-        .storageDelegate          = *initParams.persistentStorageDelegate,
-        .diagnosticDataProvider   = DeviceLayer::GetDiagnosticDataProvider(),
-        .platformManager          = DeviceLayer::PlatformMgr(),
-        .failSafeContext          = Server::GetInstance().GetFailSafeContext(),
-        .breadcrumbTracker        = gRootNodeDevice->GeneralCommissioning(),
-        .bindingTable             = Clusters::Binding::Table::GetInstance(),
-        .bindingManager           = Clusters::Binding::Manager::GetInstance(),
-        .bindingHandler           = gBindingHandler,
-        .testEventTriggerDelegate = *initParams.testEventTriggerDelegate,
-        .identifyDelegate         = gIdentifyDelegate,
-        .deviceInfoProvider       = *deviceInfoProvider,
-    });
-
-    VerifyOrReturnError(!gDeviceType.empty(), CHIP_ERROR_INVALID_ARGUMENT);
-
-    auto & deviceFactory = NoHooksDeviceFactory::GetInstance();
-
-    if (!deviceFactory.IsValidDevice(gDeviceType))
-    {
-        ChipLogError(AppServer, "Invalid device type: %s", gDeviceType.c_str());
-        return CHIP_ERROR_INVALID_ARGUMENT;
-    }
-
-    auto created = deviceFactory.Create(gDeviceType);
-    VerifyOrReturnError(created.device != nullptr, CHIP_ERROR_NO_MEMORY);
-
+    // Register the same upstream device type on four fixed endpoints.
+    // EP 1..3 are momentary outputs; EP 4 is the persistent lock.
     ConsecutiveEndpointIdAllocator allocator(kDeviceEndpointId);
-    ReturnErrorOnFailure(created.Register(allocator, *gDataModelProvider));
-    gConstructedDevice = std::move(created.device);
+    for (auto & device : gConstructedDevices)
+    {
+        device = std::make_unique<LoggingOnOffPlugInUnit>(LoggingOnOffPlugInUnit::Context{
+            .groupDataProvider = gGroupDataProvider,
+            .fabricTable       = Server::GetInstance().GetFabricTable(),
+            .timerDelegate     = gTimerDelegate,
+            .identifyDelegate  = gIdentifyDelegate,
+        });
+        VerifyOrReturnError(device != nullptr, CHIP_ERROR_NO_MEMORY);
+        ReturnErrorOnFailure(static_cast<DeviceInterface &>(*device).Register(allocator, *gDataModelProvider));
+        ReturnErrorOnFailure(gDataModelProvider->Attach(device->GetEndpointId(), device->OnOffCluster()));
+    }
 
     initParams.dataModelProvider = gDataModelProvider.get();
 
     return CHIP_NO_ERROR;
 }
 
-CHIP_ERROR DoStartAllDevicesServer(const std::string & deviceType, bool persistDeviceType)
+CHIP_ERROR DoStartAllDevicesServer()
 {
     VerifyOrReturnError(!gServerStarted, CHIP_ERROR_INCORRECT_STATE);
     VerifyOrReturnError(gInitParams != nullptr, CHIP_ERROR_INCORRECT_STATE);
-    VerifyOrReturnError(!deviceType.empty(), CHIP_ERROR_INVALID_ARGUMENT);
-
-    gDeviceType = deviceType;
 
     ReturnErrorOnFailure(PopulateAllDevicesDataModelProvider(*gInitParams));
     ReturnErrorOnFailure(Server::GetInstance().Init(*gInitParams));
-
+    ReturnErrorOnFailure(gDataModelProvider->Begin());
     {
         auto & server = Server::GetInstance();
         LogErrorOnFailure(
             gBindingHandler.Init(Clusters::Binding::Manager::GetInstance(),
                                  { &server.GetFabricTable(), server.GetCASESessionManager(), &server.GetPersistentStorage() },
                                  server.GetExchangeManager()));
-    }
-
-    if (persistDeviceType)
-    {
-        ReturnErrorOnFailure(gInitParams->persistentStorageDelegate->SyncSetKeyValue(kDeviceTypeStorageKey, gDeviceType.data(),
-                                                                                     static_cast<uint16_t>(gDeviceType.size())));
     }
 
     gServerStarted = true;
@@ -234,7 +207,7 @@ CHIP_ERROR DoStartAllDevicesServer(const std::string & deviceType, bool persistD
 
     AppFabricTableDelegate::Init();
 
-    ChipLogProgress(AppServer, "All-devices server started with device type '%s'", gDeviceType.c_str());
+    ChipLogProgress(AppServer, "[GATES] Server started: EP 1..3 triggers, EP 4 lock");
 
     return CHIP_NO_ERROR;
 }
@@ -250,29 +223,13 @@ CHIP_ERROR InitAllDevicesServer(CommonCaseDeviceServerInitParams & initParams)
 {
     gInitParams = &initParams;
 
-    char storedDeviceType[kMaxDeviceTypeLength] = {};
-    uint16_t storedLen                          = sizeof(storedDeviceType);
-
-    CHIP_ERROR storedErr =
-        initParams.persistentStorageDelegate->SyncGetKeyValue(kDeviceTypeStorageKey, storedDeviceType, storedLen);
-
-    if (storedErr == CHIP_NO_ERROR && storedLen > 0)
-    {
-        std::string deviceType(storedDeviceType, storedLen);
-
-        ChipLogProgress(AppServer, "Found stored device type '%s', starting all-devices server", deviceType.c_str());
-
-        return DoStartAllDevicesServer(deviceType, false /* persistDeviceType */);
-    }
-
-    ChipLogProgress(AppServer, "No stored device type found; use 'devtype set <device-type>' to select one");
-
-    return CHIP_NO_ERROR;
+    return DoStartAllDevicesServer();
 }
 
-CHIP_ERROR StartAllDevicesServer(const std::string & deviceType)
+CHIP_ERROR StartAllDevicesServer(const std::string &)
 {
-    return DoStartAllDevicesServer(deviceType, true /* persistDeviceType */);
+    // Fixed endpoints; shell-based device selection is not supported.
+    return CHIP_ERROR_INCORRECT_STATE;
 }
 
 } // namespace all_devices
